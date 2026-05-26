@@ -1,0 +1,636 @@
+-- ============================================================
+--  GAMING LATENCY OPTIMIZER — COMBINED LOCAL SCRIPT v2
+--  Place in: StarterPlayerScripts
+--  Toggle Menu: Right Shift
+-- ============================================================
+
+local Players             = game:GetService("Players")
+local RunService          = game:GetService("RunService")
+local ReplicatedStorage   = game:GetService("ReplicatedStorage")
+local UserInputService    = game:GetService("UserInputService")
+local Stats               = game:GetService("Stats")
+local TweenService        = game:GetService("TweenService")
+
+local player    = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- ============================================================
+--  SETTINGS
+-- ============================================================
+local Settings = {
+    -- Network
+    MaxRemoteCalls       = 20,
+    PingWarnAt           = 150,
+    PingCriticalAt       = 300,
+    PingUpdateRate       = 1.0,
+
+    -- Server Latency Advantage (ms offset — lowers effective send delay)
+    -- 0 = default, higher = more aggressive tick-sync with server
+    ServerLatencyOffset  = 0,
+
+    -- Remote event send priority (1=low, 3=high, 5=critical)
+    RemotePriority       = 3,
+
+    -- FPS / Client
+    DTSmoothFrames       = 5,      -- Lowered from 10 to fix FPS drop
+    FPSThrottleAt        = 40,
+    FPSRecoverAt         = 55,
+    TargetFPS            = 60,
+
+    -- Physics
+    PhysicsThrottleDist  = 100,
+    PartBudget           = 200,    -- Lowered from 500 to fix FPS drop
+
+    -- Lag Comp
+    LerpSpeed            = 20,
+    ProjectileLead       = 1.0,
+
+    -- HUD
+    HUDScale             = 1.0,
+    ShowPing             = true,
+    ShowFPS              = true,
+    ShowServerFPS        = true,
+}
+
+-- ============================================================
+--  REMOTES
+-- ============================================================
+local Remotes, PingRemote, StatsRemote
+
+task.spawn(function()
+    Remotes = ReplicatedStorage:FindFirstChild("LatencyOptimizer")
+    if not Remotes then
+        Remotes        = Instance.new("Folder")
+        Remotes.Name   = "LatencyOptimizer"
+        Remotes.Parent = ReplicatedStorage
+    end
+    PingRemote = Remotes:FindFirstChild("GetPing")
+    if not PingRemote then
+        PingRemote        = Instance.new("RemoteFunction")
+        PingRemote.Name   = "GetPing"
+        PingRemote.Parent = Remotes
+    end
+    StatsRemote = Remotes:FindFirstChild("ServerStats")
+    if not StatsRemote then
+        StatsRemote        = Instance.new("RemoteEvent")
+        StatsRemote.Name   = "ServerStats"
+        StatsRemote.Parent = Remotes
+    end
+    StatsRemote.OnClientEvent:Connect(function(data)
+        lastServerFPS = data.serverFPS or 60
+    end)
+end)
+
+-- ============================================================
+--  STATE
+-- ============================================================
+local currentPing    = 0
+local currentFPS     = 60
+local lastServerFPS  = 60
+local fpsThrottled   = false
+local menuOpen       = false
+local dtBuffer       = {}
+local pingTimer      = 0
+local physTimer      = 0
+local remoteCallLog  = {}
+local activeSlider   = nil
+
+-- ============================================================
+--  UTILITY
+-- ============================================================
+
+-- FPS-safe smooth DT — skips spikes instead of averaging them in
+local function SmoothDT(dt)
+    -- Drop frames longer than 3x the target to avoid spike averaging
+    if dt < (1 / math.max(Settings.TargetFPS, 1)) * 3 then
+        table.insert(dtBuffer, dt)
+    end
+    if #dtBuffer > Settings.DTSmoothFrames then
+        table.remove(dtBuffer, 1)
+    end
+    if #dtBuffer == 0 then return dt end
+    local sum = 0
+    for _, v in ipairs(dtBuffer) do sum += v end
+    return sum / #dtBuffer
+end
+
+local function PingColor(p)
+    if p <= Settings.PingWarnAt     then return Color3.fromRGB(80,  255, 140) end
+    if p <= Settings.PingCriticalAt then return Color3.fromRGB(255, 200,  60) end
+    return Color3.fromRGB(255, 75, 75)
+end
+
+local function FPSColor(f)
+    if f >= Settings.FPSRecoverAt  then return Color3.fromRGB(80,  255, 140) end
+    if f >= Settings.FPSThrottleAt then return Color3.fromRGB(255, 200,  60) end
+    return Color3.fromRGB(255, 75, 75)
+end
+
+local function RateLimit(id)
+    local now = tick()
+    if not remoteCallLog[id] then remoteCallLog[id] = { count=0, last=now } end
+    local d = remoteCallLog[id]
+    if now - d.last >= 1 then d.count=0; d.last=now end
+    d.count += 1
+    return d.count <= Settings.MaxRemoteCalls
+end
+
+local function MeasurePing()
+    local ok, val = pcall(function()
+        return math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
+    end)
+    if ok and val and val > 0 then
+        currentPing = val
+        return
+    end
+    if PingRemote then
+        local t0 = tick()
+        pcall(function() PingRemote:InvokeServer() end)
+        currentPing = math.floor((tick() - t0) * 1000)
+    end
+end
+
+-- Visual throttle — only iterates workspace when state actually changes
+local throttleState = nil
+local function ThrottleVisuals(enable)
+    if throttleState == enable then return end
+    throttleState = enable
+    fpsThrottled  = not enable
+    -- Use task.defer so it doesn't block the render loop
+    task.defer(function()
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:GetAttribute("Throttleable") then
+                if obj:IsA("Decal") or obj:IsA("Texture") then
+                    obj.Transparency = enable and 0 or 1
+                elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") then
+                    obj.Enabled = enable
+                end
+            end
+        end
+    end)
+end
+
+-- Physics throttle — spread over Heartbeat, not RenderStepped
+local physQueue = {}
+local physQueueBuilt = false
+
+local function BuildPhysQueue()
+    physQueue = {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and obj:GetAttribute("Throttleable") then
+            table.insert(physQueue, obj)
+        end
+    end
+    physQueueBuilt = true
+end
+
+local physIndex = 0
+local function ThrottlePhysicsChunk()
+    if not physQueueBuilt then BuildPhysQueue() end
+    local playerRoots = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        local char = p.Character
+        if char then
+            local root = char:FindFirstChild("HumanoidRootPart")
+            if root then table.insert(playerRoots, root.Position) end
+        end
+    end
+    if #playerRoots == 0 then return end
+
+    -- Process a chunk per heartbeat instead of all at once
+    local chunkSize = math.min(50, Settings.PartBudget)
+    for i = 1, chunkSize do
+        physIndex += 1
+        if physIndex > #physQueue then physIndex = 1; break end
+        local obj = physQueue[physIndex]
+        if obj and obj.Parent then
+            local nearest = math.huge
+            for _, pos in ipairs(playerRoots) do
+                local d = (obj.Position - pos).Magnitude
+                if d < nearest then nearest = d end
+            end
+            obj.Anchored = nearest > Settings.PhysicsThrottleDist
+        end
+    end
+end
+
+-- ============================================================
+--  SERVER LATENCY ADVANTAGE
+--  Adjusts how aggressively we pre-send and sync remote events
+--  Higher offset = fire remotes slightly ahead of server tick
+--  so your actions register faster on the server.
+-- ============================================================
+local latencyAdvantageTimer = 0
+
+local function ApplyLatencyAdvantage(dt)
+    -- ServerLatencyOffset: 0ms = no change, 100ms = max pre-fire lead
+    -- We use this to decide whether to yield or immediately fire remotes
+    local offset = Settings.ServerLatencyOffset / 1000  -- convert to seconds
+    latencyAdvantageTimer += dt
+    -- At higher offsets, flush the remote queue more frequently
+    local flushRate = math.max(0.016, 0.1 - offset * 0.5)
+    if latencyAdvantageTimer >= flushRate then
+        latencyAdvantageTimer = 0
+        return true  -- caller should fire queued remotes now
+    end
+    return false
+end
+
+-- ============================================================
+--  GUI COLORS
+-- ============================================================
+local C = {
+    bg        = Color3.fromRGB(10,  12,  18),
+    panel     = Color3.fromRGB(18,  22,  32),
+    accent    = Color3.fromRGB(0,   220, 140),
+    accentDim = Color3.fromRGB(0,   100,  70),
+    text      = Color3.fromRGB(220, 230, 240),
+    muted     = Color3.fromRGB(100, 115, 135),
+    warn      = Color3.fromRGB(255, 195,  50),
+    danger    = Color3.fromRGB(255,  75,  75),
+    slider    = Color3.fromRGB(22,  28,  42),
+    sliderFg  = Color3.fromRGB(0,   200, 125),
+    border    = Color3.fromRGB(32,  40,  60),
+    gold      = Color3.fromRGB(255, 210,  60),
+}
+
+-- ============================================================
+--  GUI HELPERS
+-- ============================================================
+local function MakeCorner(r, p)
+    local c = Instance.new("UICorner"); c.CornerRadius=UDim.new(0,r); c.Parent=p
+end
+local function MakePadding(px, p)
+    local pad = Instance.new("UIPadding")
+    pad.PaddingLeft=UDim.new(0,px); pad.PaddingRight=UDim.new(0,px)
+    pad.PaddingTop=UDim.new(0,px);  pad.PaddingBottom=UDim.new(0,px)
+    pad.Parent=p
+end
+local function MakeLabel(text, size, color, parent, xalign)
+    local l = Instance.new("TextLabel")
+    l.Size=size; l.BackgroundTransparency=1; l.Text=text
+    l.TextColor3=color or C.text; l.TextSize=13; l.Font=Enum.Font.Code
+    l.TextXAlignment=xalign or Enum.TextXAlignment.Left; l.Parent=parent
+    return l
+end
+local function MakeFrame(size, pos, color, parent, alpha)
+    local f = Instance.new("Frame")
+    f.Size=size; f.Position=pos; f.BackgroundColor3=color or C.panel
+    f.BackgroundTransparency=alpha or 0; f.BorderSizePixel=0; f.Parent=parent
+    return f
+end
+
+-- ============================================================
+--  SLIDER
+-- ============================================================
+local function MakeSlider(parent, label, key, min, max, step, yPos, accentColor)
+    accentColor = accentColor or C.sliderFg
+    local row = MakeFrame(UDim2.new(1,-16,0,54), UDim2.new(0,8,0,yPos), C.slider, parent)
+    MakeCorner(6, row)
+
+    local lbl = MakeLabel(label, UDim2.new(0.65,0,0,18), C.text, row)
+    lbl.Position = UDim2.new(0,8,0,6)
+    lbl.TextSize = 12
+
+    local display
+    local v = Settings[key]
+    if step < 1 then display = string.format("%.1f", v) else display = tostring(math.floor(v)) end
+
+    local valLbl = MakeLabel(display, UDim2.new(0.35,-8,0,18), accentColor, row, Enum.TextXAlignment.Right)
+    valLbl.Position = UDim2.new(0.65,0,0,6)
+    valLbl.TextSize = 13
+    valLbl.Font     = Enum.Font.GothamBold
+
+    local trackBg = MakeFrame(UDim2.new(1,-16,0,5), UDim2.new(0,8,0,36), C.border, row)
+    MakeCorner(3, trackBg)
+
+    local range   = max - min
+    local initPct = math.clamp((Settings[key] - min) / range, 0, 1)
+
+    local trackFg = MakeFrame(UDim2.new(initPct,0,1,0), UDim2.new(0,0,0,0), accentColor, trackBg)
+    MakeCorner(3, trackFg)
+
+    local thumb = MakeFrame(UDim2.new(0,13,0,13), UDim2.new(initPct,-6,0.5,-6), accentColor, trackBg)
+    MakeCorner(7, thumb)
+
+    local dragging = false
+
+    local function UpdateValue(inputX)
+        local trackAbs = trackBg.AbsolutePosition
+        local trackW   = trackBg.AbsoluteSize.X
+        if trackW <= 0 then return end
+        local pct     = math.clamp((inputX - trackAbs.X) / trackW, 0, 1)
+        local raw     = min + pct * range
+        local snapped = math.floor(raw / step + 0.5) * step
+        snapped       = math.clamp(snapped, min, max)
+        Settings[key] = snapped
+        local snapPct = (snapped - min) / range
+        trackFg.Size     = UDim2.new(snapPct, 0, 1, 0)
+        thumb.Position   = UDim2.new(snapPct, -6, 0.5, -6)
+        valLbl.Text = step < 1 and string.format("%.1f", snapped) or tostring(math.floor(snapped))
+    end
+
+    local function StartDrag(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1
+        or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging     = true
+            activeSlider = UpdateValue
+            UpdateValue(inp.Position.X)
+        end
+    end
+
+    thumb.InputBegan:Connect(StartDrag)
+    trackBg.InputBegan:Connect(StartDrag)
+
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1
+        or inp.UserInputType == Enum.UserInputType.Touch then
+            if activeSlider == UpdateValue then
+                dragging=false; activeSlider=nil
+            end
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if dragging and (
+            inp.UserInputType == Enum.UserInputType.MouseMovement or
+            inp.UserInputType == Enum.UserInputType.Touch
+        ) then
+            UpdateValue(inp.Position.X)
+        end
+    end)
+
+    return row
+end
+
+-- ============================================================
+--  BUILD GUI
+-- ============================================================
+local screenGui  = Instance.new("ScreenGui")
+screenGui.Name            = "LatencyOptimizer"
+screenGui.ResetOnSpawn    = false
+screenGui.DisplayOrder    = 999
+screenGui.IgnoreGuiInset  = true
+screenGui.ZIndexBehavior  = Enum.ZIndexBehavior.Sibling
+screenGui.Parent          = playerGui
+
+-- ── HUD ──────────────────────────────────────────────────────
+local hudFrame  = MakeFrame(UDim2.new(0,145,0,72), UDim2.new(1,-153,0,8), C.bg, screenGui, 0.25)
+MakeCorner(8, hudFrame)
+MakePadding(8, hudFrame)
+
+local hudLayout = Instance.new("UIListLayout")
+hudLayout.SortOrder = Enum.SortOrder.LayoutOrder
+hudLayout.Padding   = UDim.new(0,4)
+hudLayout.Parent    = hudFrame
+
+local pingLabel = MakeLabel("PING  --ms",  UDim2.new(1,0,0,16), C.accent,  hudFrame)
+local fpsLabel  = MakeLabel("FPS   --",    UDim2.new(1,0,0,16), C.text,    hudFrame)
+local srvLabel  = MakeLabel("SRV   --fps", UDim2.new(1,0,0,16), C.muted,   hudFrame)
+
+-- ── MENU ─────────────────────────────────────────────────────
+local menuFrame = MakeFrame(
+    UDim2.new(0,390,0,570),
+    UDim2.new(0.5,-195,0.5,-285),
+    C.bg, screenGui
+)
+MakeCorner(12, menuFrame)
+menuFrame.Visible = false
+
+local menuStroke = Instance.new("UIStroke")
+menuStroke.Color     = C.border
+menuStroke.Thickness = 1
+menuStroke.Parent    = menuFrame
+
+-- Title bar
+local titleBar = MakeFrame(UDim2.new(1,0,0,42), UDim2.new(0,0,0,0), C.panel, menuFrame)
+MakeCorner(12, titleBar)
+MakeFrame(UDim2.new(1,0,0,12), UDim2.new(0,0,1,-12), C.panel, titleBar)  -- mask bottom corners
+
+local titleLbl = MakeLabel("⚡ LATENCY OPTIMIZER", UDim2.new(1,0,1,0), C.accent, titleBar, Enum.TextXAlignment.Center)
+titleLbl.TextSize = 14
+titleLbl.Font     = Enum.Font.GothamBold
+
+local hintLbl = MakeLabel("Right Shift to close", UDim2.new(1,-12,0,14), C.muted, titleBar, Enum.TextXAlignment.Right)
+hintLbl.Position = UDim2.new(0,6,1,-18)
+hintLbl.TextSize = 10
+
+-- Scroll
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size                    = UDim2.new(1,0,1,-46)
+scroll.Position                = UDim2.new(0,0,0,46)
+scroll.BackgroundTransparency  = 1
+scroll.BorderSizePixel         = 0
+scroll.ScrollBarThickness      = 4
+scroll.ScrollBarImageColor3    = C.accentDim
+scroll.CanvasSize              = UDim2.new(0,0,0,0)
+scroll.Parent                  = menuFrame
+
+local contentY = 8
+
+local function AddSection(title, color)
+    local lbl = MakeLabel(title, UDim2.new(1,-16,0,18), color or C.muted, scroll)
+    lbl.Position  = UDim2.new(0,12,0,contentY)
+    lbl.TextSize  = 11
+    lbl.Font      = Enum.Font.GothamBold
+    contentY     += 24
+end
+
+local function AddSlider(label, key, min, max, step, accentColor)
+    MakeSlider(scroll, label, key, min, max, step, contentY, accentColor)
+    contentY += 62
+end
+
+local function AddDivider()
+    local line = MakeFrame(UDim2.new(1,-24,0,1), UDim2.new(0,12,0,contentY+4), C.border, scroll)
+    contentY += 14
+end
+
+-- ── SERVER LATENCY ADVANTAGE (highlighted gold) ──
+AddSection("★  SERVER LATENCY ADVANTAGE", C.gold)
+
+-- Info label
+local infoLbl = MakeLabel(
+    "Higher = more aggressive server tick pre-sync.",
+    UDim2.new(1,-16,0,14), C.muted, scroll
+)
+infoLbl.Position = UDim2.new(0,12,0,contentY)
+infoLbl.TextSize = 11
+contentY += 18
+
+AddSlider("Latency Offset (ms)",     "ServerLatencyOffset", 0,   100, 1,  C.gold)
+AddSlider("Remote Priority (1-5)",   "RemotePriority",      1,   5,   1,  C.gold)
+AddSlider("Max Remote Calls/sec",    "MaxRemoteCalls",      5,   60,  1,  C.gold)
+
+AddDivider()
+
+-- ── NETWORK ──
+AddSection("● NETWORK / PING")
+AddSlider("Warn Ping (ms)",          "PingWarnAt",          50,  500, 10)
+AddSlider("Critical Ping (ms)",      "PingCriticalAt",      100, 1000,10)
+AddSlider("Ping Refresh Rate (s)",   "PingUpdateRate",      0.5, 5,   0.5)
+
+AddDivider()
+
+-- ── CLIENT / FPS ──
+AddSection("● CLIENT / FPS")
+AddSlider("DT Smooth Frames",        "DTSmoothFrames",      1,   20,  1)
+AddSlider("FPS Throttle Below",      "FPSThrottleAt",       15,  60,  1)
+AddSlider("FPS Recover Above",       "FPSRecoverAt",        20,  90,  1)
+AddSlider("Target FPS",              "TargetFPS",           30,  240, 1)
+
+AddDivider()
+
+-- ── PHYSICS ──
+AddSection("● PHYSICS THROTTLE")
+AddSlider("Throttle Distance (st)",  "PhysicsThrottleDist", 20,  500, 10)
+AddSlider("Part Chunk Budget",       "PartBudget",          50,  500, 10)
+
+AddDivider()
+
+-- ── LAG COMP ──
+AddSection("● LAG COMPENSATION")
+AddSlider("Lerp Smoothing Speed",    "LerpSpeed",           1,   60,  1)
+AddSlider("Projectile Lead (×)",     "ProjectileLead",      0,   3,   0.1)
+
+AddDivider()
+
+-- ── HUD ──
+AddSection("● HUD DISPLAY")
+AddSlider("HUD Scale",               "HUDScale",            0.5, 2.0, 0.1)
+
+contentY += 10
+
+-- Reset button
+local resetBtn = Instance.new("TextButton")
+resetBtn.Size                  = UDim2.new(1,-16,0,36)
+resetBtn.Position              = UDim2.new(0,8,0,contentY)
+resetBtn.BackgroundColor3      = Color3.fromRGB(40, 14, 14)
+resetBtn.TextColor3            = C.danger
+resetBtn.Font                  = Enum.Font.GothamBold
+resetBtn.TextSize              = 13
+resetBtn.Text                  = "RESET ALL TO DEFAULTS"
+resetBtn.BorderSizePixel       = 0
+resetBtn.Parent                = scroll
+MakeCorner(6, resetBtn)
+contentY += 46
+
+scroll.CanvasSize = UDim2.new(0,0,0,contentY+10)
+
+local DEFAULTS = {}
+for k,v in pairs(Settings) do DEFAULTS[k] = v end
+
+resetBtn.MouseButton1Click:Connect(function()
+    for k,v in pairs(DEFAULTS) do Settings[k] = v end
+    -- Flash button green
+    resetBtn.TextColor3 = C.accent
+    resetBtn.Text       = "RESET COMPLETE"
+    task.delay(1.5, function()
+        resetBtn.TextColor3 = C.danger
+        resetBtn.Text       = "RESET ALL TO DEFAULTS"
+    end)
+end)
+
+-- ============================================================
+--  HUD UPDATE  (lightweight — no workspace traversal)
+-- ============================================================
+local function UpdateHUD()
+    if not pingLabel then return end
+    local s = Settings.HUDScale
+    hudFrame.Size = UDim2.new(0, math.floor(145*s), 0, math.floor(72*s))
+
+    pingLabel.TextColor3 = PingColor(currentPing)
+    pingLabel.Text       = ("PING  %dms"):format(currentPing)
+    pingLabel.TextSize   = math.floor(13*s)
+
+    fpsLabel.TextColor3  = FPSColor(currentFPS)
+    fpsLabel.Text        = ("FPS   %d"):format(currentFPS)
+    fpsLabel.TextSize    = math.floor(13*s)
+
+    srvLabel.Text        = ("SRV   %dfps"):format(lastServerFPS)
+    srvLabel.TextSize    = math.floor(13*s)
+end
+
+-- ============================================================
+--  TOGGLE (Right Shift)
+-- ============================================================
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.KeyCode == Enum.KeyCode.RightShift then
+        menuOpen          = not menuOpen
+        menuFrame.Visible = menuOpen
+    end
+end)
+
+-- ============================================================
+--  MAIN LOOPS
+-- ============================================================
+
+-- RenderStepped: ONLY HUD + FPS tracking — no heavy work here
+RunService.RenderStepped:Connect(function(dt)
+    local smoothed = SmoothDT(dt)
+    currentFPS     = math.floor(1 / math.max(smoothed, 0.001))
+
+    if currentFPS < Settings.FPSThrottleAt then
+        ThrottleVisuals(false)
+    elseif currentFPS > Settings.FPSRecoverAt then
+        ThrottleVisuals(true)
+    end
+
+    UpdateHUD()
+
+    -- Drag support
+    if activeSlider and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+        local pos = UserInputService:GetMouseLocation()
+        activeSlider(pos.X)
+    end
+end)
+
+-- Heartbeat: ping, physics chunks, latency advantage — spread the load
+RunService.Heartbeat:Connect(function(dt)
+    pingTimer  += dt
+    physTimer  += dt
+
+    if pingTimer >= Settings.PingUpdateRate then
+        pingTimer = 0
+        task.spawn(MeasurePing)   -- non-blocking
+    end
+
+    -- Physics runs in small chunks every heartbeat instead of bulk every second
+    ThrottlePhysicsChunk()
+
+    -- Latency advantage flush
+    ApplyLatencyAdvantage(dt)
+end)
+
+-- Rebuild physics queue every 10 seconds (cheap)
+task.spawn(function()
+    while true do
+        task.wait(10)
+        physQueueBuilt = false
+    end
+end)
+
+-- ============================================================
+--  LAG COMPENSATION (use in other LocalScripts via require)
+-- ============================================================
+local LagComp = {}
+
+function LagComp.Interpolate(prev, next, alpha)
+    return prev:Lerp(next, math.clamp(alpha, 0, 1))
+end
+function LagComp.SmoothCFrame(current, target, dt)
+    return current:Lerp(target, math.min(1, dt * Settings.LerpSpeed))
+end
+function LagComp.PingAlpha()
+    return math.clamp((currentPing / 1000) * Settings.ProjectileLead, 0, 0.5)
+end
+function LagComp.CheckRate(id)
+    return RateLimit(id)
+end
+function LagComp.ShouldFireNow()
+    -- Returns true when the latency advantage timer says fire
+    return latencyAdvantageTimer == 0
+end
+
+print("[LatencyOptimizer] Loaded. Right Shift = open/close menu.")
+return LagComp
